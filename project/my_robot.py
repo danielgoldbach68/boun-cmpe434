@@ -5,9 +5,7 @@ from typing import NamedTuple
 
 from mujoco import MjData, MjModel
 
-from local_avoidance import (
-    HIT_MEMORY, PATH_LOOKAHEAD, SCAN_PERIOD, LocalCostmap,
-)
+from local_avoidance import CLEARANCE, HIT_MEMORY, PATH_LOOKAHEAD, SCAN_PERIOD, LocalCostmap
 from plan_a_star import AStarPlanner, Tile
 
 WorldPoint = tuple[float, float]
@@ -65,7 +63,7 @@ SLOW_ZONE: float = 2.0  # m from either end of a straight
 STRAIGHT_SPEED_GAIN: float = 0.2  # 1/s
 LOCAL_TOLERANCE: float = 0.08  # m
 LOCAL_CRUISE_SPEED: float = 0.6  # m/s
-MOTION_CHECK_TIME: float = 0.5  # s
+LIDAR_STOP_DISTANCE: float = 0.70  # m forward from the base center
 
 
 class Controller:
@@ -96,9 +94,9 @@ class Controller:
             for i in range(19)
         ]
         self.recent_hits: deque[tuple[float, list[WorldPoint]]] = deque()
-        self.costmap: LocalCostmap | None = None
         self.next_scan = 0.0
         self.waiting = False
+        self.replan_requested = False
 
         self.target_index: int = 1
         self.aligning: bool = True
@@ -133,10 +131,12 @@ class Controller:
         distance: float = hypot(end[0] - position[0], end[1] - position[1])
         at_finish: bool = self.target_index == len(self.waypoints) - 1
         if self.resume_index is not None:
-            if distance <= LOCAL_TOLERANCE:
+            while distance <= LOCAL_TOLERANCE:
                 self.target_index += 1
-                self.aligning = True
-                return 0.0, 0.0
+                if self.target_index >= len(self.waypoints):
+                    return 0.0, 0.0
+                end = self.waypoints[self.target_index]
+                distance = hypot(end[0] - position[0], end[1] - position[1])
         else:
             tolerance = FINISH_TOLERANCE if at_finish else CORNER_TOLERANCE
             if self.braking or distance <= tolerance:
@@ -168,16 +168,23 @@ class Controller:
         lateral: float = lateral_offset(offset, yaw)
         curvature: float = pursuit_curvature(offset, lateral)
         speeds = self._pursuit_wheel_speeds(offset, yaw, speed, curvature)
-        if self._motion_clear(position, yaw, speeds):
-            return speeds
-        # The arc can clip an obstacle even when the straight segment is clear.
-        # Align in place before attempting to drive along the segment again.
-        self.aligning = True
-        heading_error = atan2(lateral, cos(yaw) * offset[0] + sin(yaw) * offset[1])
-        return wheel_speeds(0.0, self._bounded_turn_rate(3.0 * heading_error))
+        if sum(speeds) > 0 and self._obstacle_ahead(position, yaw):
+            self.replan_requested = True
+            return 0.0, 0.0
+        return speeds
 
-    def _update_local_plan(self, time: float, position: WorldPoint) -> None:
-        self.next_scan = time + SCAN_PERIOD
+    def _obstacle_ahead(self, position: WorldPoint, yaw: float) -> bool:
+        """Check fresh hits in a short strip in front of the base."""
+        forward_x, forward_y = cos(yaw), sin(yaw)
+        for hit_x, hit_y in self._laser_hits():
+            dx, dy = hit_x - position[0], hit_y - position[1]
+            ahead = dx * forward_x + dy * forward_y
+            sideways = dy * forward_x - dx * forward_y
+            if 0 < ahead < LIDAR_STOP_DISTANCE and abs(sideways) < CLEARANCE:
+                return True
+        return False
+
+    def _laser_hits(self) -> list[WorldPoint]:
         hits = []
         for sensor, site in self.laser:
             distance = float(sensor.data[0])
@@ -187,10 +194,16 @@ class Controller:
                     float(site.xpos[0] + distance * site.xmat[2]),
                     float(site.xpos[1] + distance * site.xmat[5]),
                 ))
+        return hits
+
+    def _update_local_plan(self, time: float, position: WorldPoint) -> None:
+        self.next_scan = time + SCAN_PERIOD
+        replan_requested, self.replan_requested = self.replan_requested, False
+        hits = self._laser_hits()
         self.recent_hits.append((time, hits))
         while time - self.recent_hits[0][0] > HIT_MEMORY:
             self.recent_hits.popleft()
-        self.costmap = costmap = LocalCostmap(
+        costmap = LocalCostmap(
             self.tiles, position, [hit for _, scan in self.recent_hits for hit in scan]
         )
 
@@ -209,12 +222,12 @@ class Controller:
                     self.aligning = True
                     self.waiting = False
                     return
-            elif rejoin_clear and costmap.path_clear(
+            elif not replan_requested and rejoin_clear and costmap.path_clear(
                 position, self.waypoints[self.target_index:], PATH_LOOKAHEAD
             ):
                 self.waiting = False
                 return
-        elif costmap.path_clear(
+        elif not replan_requested and costmap.path_clear(
             position, self.global_waypoints[self.global_index:], PATH_LOOKAHEAD
         ):
             self.waiting = False
@@ -228,29 +241,6 @@ class Controller:
             self.braking = False
             self.aligning = True
 
-    def _motion_clear(
-        self, position: WorldPoint, yaw: float, speeds: WheelSpeeds
-    ) -> bool:
-        if self.costmap is None:
-            return False
-        left, right = speeds
-        velocity = (left + right) * WHEEL_RADIUS / 2
-        turn_rate = (right - left) * WHEEL_RADIUS / TRACK
-        if abs(velocity) < 1e-6:
-            return True  # Turning in place uses the same circular footprint.
-        for step in range(1, 7):
-            t = MOTION_CHECK_TIME * step / 6
-            if abs(turn_rate) < 1e-6:
-                dx, dy = velocity * t * cos(yaw), velocity * t * sin(yaw)
-            else:
-                radius = velocity / turn_rate
-                heading = yaw + turn_rate * t
-                dx = radius * (sin(heading) - sin(yaw))
-                dy = radius * (cos(yaw) - cos(heading))
-            if not self.costmap.is_free((position[0] + dx, position[1] + dy)):
-                return False
-        return True
-
     def _pursuit_wheel_speeds(
         self, offset: WorldPoint, yaw: float, speed: float, curvature: float
     ) -> WheelSpeeds:
@@ -258,7 +248,9 @@ class Controller:
         angle: float = atan2(offset[1], offset[0]) - yaw
         heading_error: float = atan2(sin(angle), cos(angle))
         threshold: float = ALIGN_TOLERANCE if self.aligning else REALIGN_THRESHOLD
-        self.aligning = abs(heading_error) > threshold
+        self.aligning = (
+            self.aligning or self.resume_index is None
+        ) and abs(heading_error) > threshold
         if self.aligning:
             return wheel_speeds(0.0, self._bounded_turn_rate(2.0 * heading_error))
 
