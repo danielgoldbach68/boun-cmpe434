@@ -43,6 +43,7 @@ APPROACH_GAIN: float = 0.8  # 1/s
 LOCAL_TOLERANCE: float = 0.08  # m
 LOCAL_CRUISE_SPEED: float = 0.6  # m/s
 LIDAR_STOP_DISTANCE: float = 0.70  # m forward from the base center
+DETOUR_DELAY: float = 2.0  # s to let a moving obstacle clear the global path
 
 
 class Controller:
@@ -74,6 +75,7 @@ class Controller:
         ]
         self.next_scan = 0.0
         self.waiting = False
+        self.blocked_since: float | None = None
         self.replan_requested = False
 
         self.target_index: int = 1
@@ -190,12 +192,21 @@ class Controller:
         if not replan_requested and costmap.path_clear(
             position, self.waypoints[self.target_index:], PATH_LOOKAHEAD
         ):
+            self.blocked_since = None
             self.waiting = False
             return
+
+        if self.resume_index is None:
+            if self.blocked_since is None:
+                self.blocked_since = time
+            if time - self.blocked_since < DETOUR_DELAY:
+                self.waiting = True
+                return
 
         detour = costmap.detour(position, self.global_waypoints, self.global_index)
         self.waiting = detour is None
         if detour is not None:
+            self.blocked_since = None
             self.waypoints, self.resume_index = detour
             self.target_index = 1
             self.aligning = True
