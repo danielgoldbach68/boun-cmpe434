@@ -37,7 +37,7 @@ CORNER_TOLERANCE: float = 0.15  # m
 FINISH_TOLERANCE: float = 0.35  # m, inside the simulator's finish radius
 CRUISE_SPEED: float = 0.6  # m/s
 MAX_TURN_RATE: float = 1.2  # rad/s
-ALIGN_TOLERANCE: float = 0.12  # rad
+ALIGN_TOLERANCE: float = 0.20  # rad
 REALIGN_THRESHOLD: float = 0.55  # rad
 APPROACH_GAIN: float = 0.8  # 1/s
 LOCAL_TOLERANCE: float = 0.08  # m
@@ -120,7 +120,6 @@ class Controller:
             if distance <= tolerance or self._entered_next_segment(position):
                 self.target_index += 1
                 self.global_index = self.target_index
-                self.aligning = True
                 return 0.0, 0.0
 
         start: WorldPoint = self.waypoints[self.target_index - 1]
@@ -187,7 +186,6 @@ class Controller:
             self.resume_index = None
             self.waypoints = self.global_waypoints
             self.target_index = self.global_index
-            self.aligning = True
 
         if not replan_requested and costmap.path_clear(
             position, self.waypoints[self.target_index:], PATH_LOOKAHEAD
@@ -209,7 +207,6 @@ class Controller:
             self.blocked_since = None
             self.waypoints, self.resume_index = detour
             self.target_index = 1
-            self.aligning = True
 
     def _pursuit_wheel_speeds(
         self, offset: WorldPoint, yaw: float, speed: float, curvature: float
