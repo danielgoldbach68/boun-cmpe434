@@ -14,7 +14,6 @@ WINDOW_RADIUS = 2 * TILE  # m on either side of the robot
 CLEARANCE = 0.40  # m, circular approximation of the base with a margin
 HIT_CLEARANCE = 0.50  # m, extra margin for widely spaced beams
 SCAN_PERIOD = 0.10  # simulation seconds
-HIT_MEMORY = 0.35  # simulation seconds
 PATH_LOOKAHEAD = 1.0  # m
 
 

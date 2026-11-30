@@ -1,11 +1,10 @@
-from collections import deque
 from collections.abc import Mapping, Sequence
 from math import atan2, cos, hypot, isfinite, sin
 from typing import NamedTuple
 
 from mujoco import MjData, MjModel
 
-from local_avoidance import CLEARANCE, HIT_MEMORY, PATH_LOOKAHEAD, SCAN_PERIOD, LocalCostmap
+from local_avoidance import CLEARANCE, PATH_LOOKAHEAD, SCAN_PERIOD, LocalCostmap
 from plan_a_star import AStarPlanner, Tile
 
 WorldPoint = tuple[float, float]
@@ -93,7 +92,6 @@ class Controller:
             (d.sensor(f"robot-laser{i:02d}"), d.site(f"robot-laser{i:02d}"))
             for i in range(19)
         ]
-        self.recent_hits: deque[tuple[float, list[WorldPoint]]] = deque()
         self.next_scan = 0.0
         self.waiting = False
         self.replan_requested = False
@@ -200,12 +198,7 @@ class Controller:
         self.next_scan = time + SCAN_PERIOD
         replan_requested, self.replan_requested = self.replan_requested, False
         hits = self._laser_hits()
-        self.recent_hits.append((time, hits))
-        while time - self.recent_hits[0][0] > HIT_MEMORY:
-            self.recent_hits.popleft()
-        costmap = LocalCostmap(
-            self.tiles, position, [hit for _, scan in self.recent_hits for hit in scan]
-        )
+        costmap = LocalCostmap(self.tiles, position, hits)
 
         if self.resume_index is not None:
             suffix = self.global_waypoints[self.resume_index:]
