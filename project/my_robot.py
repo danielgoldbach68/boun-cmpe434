@@ -44,6 +44,7 @@ LOCAL_TOLERANCE: float = 0.08  # m
 LOCAL_CRUISE_SPEED: float = 0.6  # m/s
 LIDAR_STOP_DISTANCE: float = 0.70  # m forward from the base center
 DETOUR_DELAY: float = 2.0  # s to let a moving obstacle clear the global path
+DETOUR_STOP_TIMEOUT: float = 5.0  # s before retrying a stalled detour with alignment
 
 
 class Controller:
@@ -77,6 +78,7 @@ class Controller:
         self.waiting = False
         self.blocked_since: float | None = None
         self.replan_requested = False
+        self.detour_stopped_since: float | None = None
 
         self.target_index: int = 1
         self.aligning: bool = True
@@ -133,9 +135,13 @@ class Controller:
         lateral: float = lateral_offset(offset, yaw)
         curvature: float = pursuit_curvature(offset, lateral)
         speeds = self._pursuit_wheel_speeds(offset, yaw, speed, curvature)
-        if sum(speeds) > 0 and self._obstacle_ahead(position, yaw):
-            self.replan_requested = True
-            return 0.0, 0.0
+        if sum(speeds) > 0:
+            if self._obstacle_ahead(position, yaw):
+                self.replan_requested = True
+                if self.resume_index is not None and self.detour_stopped_since is None:
+                    self.detour_stopped_since = float(d.time)
+                return 0.0, 0.0
+            self.detour_stopped_since = None
         return speeds
 
     def _entered_next_segment(self, position: WorldPoint) -> bool:
@@ -184,6 +190,7 @@ class Controller:
         if self.resume_index is not None and self.target_index >= len(self.waypoints):
             self.global_index = self.resume_index
             self.resume_index = None
+            self.detour_stopped_since = None
             self.waypoints = self.global_waypoints
             self.target_index = self.global_index
 
@@ -207,6 +214,12 @@ class Controller:
             self.blocked_since = None
             self.waypoints, self.resume_index = detour
             self.target_index = 1
+            if (
+                self.detour_stopped_since is not None
+                and time - self.detour_stopped_since >= DETOUR_STOP_TIMEOUT
+            ):
+                self.aligning = True
+                self.detour_stopped_since = None
 
     def _pursuit_wheel_speeds(
         self, offset: WorldPoint, yaw: float, speed: float, curvature: float
