@@ -4,26 +4,12 @@ from typing import NamedTuple
 
 from mujoco import MjData, MjModel
 
+from controller import TILE, wheel_speeds
 from local_avoidance import CLEARANCE, PATH_LOOKAHEAD, SCAN_PERIOD, LocalCostmap
 from plan_a_star import AStarPlanner, Tile
 
 WorldPoint = tuple[float, float]
 WheelSpeeds = tuple[float, float]
-
-
-TILE = 2.0
-"""m, side length of a dungeon tile"""
-
-WHEEL_RADIUS = 0.098
-"""m"""
-
-TRACK = 0.4044
-"""m, distance between the two drive wheels"""
-
-
-def wheel_speeds(v: float, w: float) -> WheelSpeeds:
-    """Return the left and right wheel speeds (rad/s) for forward speed v (m/s) and turn rate w (rad/s)."""
-    return (v - w * TRACK / 2) / WHEEL_RADIUS, (v + w * TRACK / 2) / WHEEL_RADIUS
 
 
 class Quaternion(NamedTuple):
@@ -47,19 +33,13 @@ class Quaternion(NamedTuple):
         )
 
 LOOKAHEAD: float = 0.5  # m
-LOOKAHEAD_TIME: float = 1.25  # s
 CORNER_TOLERANCE: float = 0.15  # m
 FINISH_TOLERANCE: float = 0.35  # m, inside the simulator's finish radius
-BASELINE_SPEED: float = 0.4  # m/s
-CRUISE_SPEED: float = 0.8  # m/s
+CRUISE_SPEED: float = 0.6  # m/s
 MAX_TURN_RATE: float = 1.2  # rad/s
 ALIGN_TOLERANCE: float = 0.12  # rad
 REALIGN_THRESHOLD: float = 0.55  # rad
-STOP_SPEED: float = 0.04  # m/s
-STOP_TURN_RATE: float = 0.08  # rad/s
 APPROACH_GAIN: float = 0.8  # 1/s
-SLOW_ZONE: float = 2.0  # m from either end of a straight
-STRAIGHT_SPEED_GAIN: float = 0.2  # 1/s
 LOCAL_TOLERANCE: float = 0.08  # m
 LOCAL_CRUISE_SPEED: float = 0.6  # m/s
 LIDAR_STOP_DISTANCE: float = 0.70  # m forward from the base center
@@ -98,8 +78,6 @@ class Controller:
 
         self.target_index: int = 1
         self.aligning: bool = True
-        self.braking: bool = False
-        self.cruise_speed = CRUISE_SPEED
 
     def control(self, m: MjModel, d: MjData) -> WheelSpeeds:
         """Track the planned waypoints and return wheel speeds in rad/s.
@@ -137,33 +115,19 @@ class Controller:
                 distance = hypot(end[0] - position[0], end[1] - position[1])
         else:
             tolerance = FINISH_TOLERANCE if at_finish else CORNER_TOLERANCE
-            if self.braking or distance <= tolerance or self._entered_next_segment(position):
-                self.braking = True
-                if hypot(*base.cvel[3:5]) <= STOP_SPEED and abs(base.cvel[2]) <= STOP_TURN_RATE:
-                    self.target_index += 1
-                    self.global_index = self.target_index
-                    self.aligning = True
-                    self.braking = False
+            if distance <= tolerance or self._entered_next_segment(position):
+                self.target_index += 1
+                self.global_index = self.target_index
+                self.aligning = True
                 return 0.0, 0.0
 
         start: WorldPoint = self.waypoints[self.target_index - 1]
-        # Accelerate only in the middle of a straight, after the base has settled
-        # into its new heading and with enough distance left to slow down.
-        distance_from_start = hypot(position[0] - start[0], position[1] - start[1])
-        straight_distance = max(0.0, min(distance_from_start, distance) - SLOW_ZONE)
-        speed = min(
-            self.cruise_speed,
-            BASELINE_SPEED + STRAIGHT_SPEED_GAIN * straight_distance,
-            APPROACH_GAIN * distance,
-        )
+        speed = min(CRUISE_SPEED, APPROACH_GAIN * distance)
         if self.resume_index is not None:
-            speed = min(self.cruise_speed, LOCAL_CRUISE_SPEED, APPROACH_GAIN * distance)
-            lookahead = LOOKAHEAD
-        else:
-            lookahead = max(LOOKAHEAD, LOOKAHEAD_TIME * speed)
+            speed = min(speed, LOCAL_CRUISE_SPEED)
         next_index = self.target_index + 1
         next_end = self.waypoints[next_index] if next_index < len(self.waypoints) else None
-        target: WorldPoint = pursuit_target(position, start, end, lookahead, next_end)
+        target: WorldPoint = pursuit_target(position, start, end, LOOKAHEAD, next_end)
         offset: WorldPoint = (target[0] - position[0], target[1] - position[1])
         lateral: float = lateral_offset(offset, yaw)
         curvature: float = pursuit_curvature(offset, lateral)
@@ -221,7 +185,6 @@ class Controller:
             self.resume_index = None
             self.waypoints = self.global_waypoints
             self.target_index = self.global_index
-            self.braking = False
             self.aligning = True
 
         if not replan_requested and costmap.path_clear(
@@ -235,7 +198,6 @@ class Controller:
         if detour is not None:
             self.waypoints, self.resume_index = detour
             self.target_index = 1
-            self.braking = False
             self.aligning = True
 
     def _pursuit_wheel_speeds(
