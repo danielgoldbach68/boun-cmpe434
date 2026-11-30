@@ -1,12 +1,13 @@
+from collections import deque
 from collections.abc import Mapping, Sequence
-from math import atan2, cos, hypot, sin
+from math import atan2, cos, hypot, isfinite, sin
 from typing import NamedTuple
-
-
-import numpy as np
 
 from mujoco import MjData, MjModel
 
+from local_avoidance import (
+    HIT_MEMORY, PATH_LOOKAHEAD, SCAN_PERIOD, LocalCostmap,
+)
 from plan_a_star import AStarPlanner, Tile
 
 WorldPoint = tuple[float, float]
@@ -62,12 +63,13 @@ STOP_TURN_RATE: float = 0.08  # rad/s
 APPROACH_GAIN: float = 0.8  # 1/s
 SLOW_ZONE: float = 2.0  # m from either end of a straight
 STRAIGHT_SPEED_GAIN: float = 0.2  # 1/s
+LOCAL_TOLERANCE: float = 0.08  # m
+LOCAL_CRUISE_SPEED: float = 0.6  # m/s
+MOTION_CHECK_TIME: float = 0.5  # s
 
 
 class Controller:
     def __init__(self, m: MjModel, d: MjData, tiles: Mapping[Tile, str]) -> None:
-        self.laser = [d.sensor(f"robot-laser{i:02d}") for i in range(19)]
-
         start_position: WorldPoint = (
             float(d.site("start").xpos[0]),
             float(d.site("start").xpos[1]),
@@ -84,7 +86,19 @@ class Controller:
 
         route: list[Tile] = planner.planning(start, finish)
 
-        self.waypoints: list[WorldPoint] = self._route_to_waypoints(route)
+        self.global_waypoints: list[WorldPoint] = self._route_to_waypoints(route)
+        self.waypoints = self.global_waypoints
+        self.global_index = 1
+        self.resume_index: int | None = None
+        self.tiles = tiles
+        self.laser = [
+            (d.sensor(f"robot-laser{i:02d}"), d.site(f"robot-laser{i:02d}"))
+            for i in range(19)
+        ]
+        self.recent_hits: deque[tuple[float, list[WorldPoint]]] = deque()
+        self.costmap: LocalCostmap | None = None
+        self.next_scan = 0.0
+        self.waiting = False
 
         self.target_index: int = 1
         self.aligning: bool = True
@@ -105,32 +119,34 @@ class Controller:
         Steps 5-6       | `_pursuit_wheel_speeds` 
 
         """
-        if self.target_index >= len(self.waypoints):
-            return 0.0, 0.0
-        
-        ranges = np.array([s.data[0] for s in self.laser])
-        ranges[ranges < 0] = np.inf  # nothing within range
-        ahead = ranges[6:13].min()  # the 7 beams within 30 degrees of straight ahead
-
-        if ahead < 0.6:
-            return wheel_speeds(0.0, 1.0)  # turn in place
-
         base = d.body("robot-base_link")
         position: WorldPoint = (float(base.xpos[0]), float(base.xpos[1]))
         orientation: Quaternion = Quaternion.from_sequence(base.xquat)
         yaw: float = orientation.yaw()
 
+        if d.time >= self.next_scan:
+            self._update_local_plan(float(d.time), position)
+        if self.waiting or self.target_index >= len(self.waypoints):
+            return 0.0, 0.0
+
         end: WorldPoint = self.waypoints[self.target_index]
         distance: float = hypot(end[0] - position[0], end[1] - position[1])
         at_finish: bool = self.target_index == len(self.waypoints) - 1
-        tolerance: float = FINISH_TOLERANCE if at_finish else CORNER_TOLERANCE
-        if self.braking or distance <= tolerance:
-            self.braking = True
-            if hypot(*base.cvel[3:5]) <= STOP_SPEED and abs(base.cvel[2]) <= STOP_TURN_RATE:
+        if self.resume_index is not None:
+            if distance <= LOCAL_TOLERANCE:
                 self.target_index += 1
                 self.aligning = True
-                self.braking = False
-            return 0.0, 0.0
+                return 0.0, 0.0
+        else:
+            tolerance = FINISH_TOLERANCE if at_finish else CORNER_TOLERANCE
+            if self.braking or distance <= tolerance:
+                self.braking = True
+                if hypot(*base.cvel[3:5]) <= STOP_SPEED and abs(base.cvel[2]) <= STOP_TURN_RATE:
+                    self.target_index += 1
+                    self.global_index = self.target_index
+                    self.aligning = True
+                    self.braking = False
+                return 0.0, 0.0
 
         start: WorldPoint = self.waypoints[self.target_index - 1]
         # Accelerate only in the middle of a straight, after the base has settled
@@ -142,12 +158,98 @@ class Controller:
             BASELINE_SPEED + STRAIGHT_SPEED_GAIN * straight_distance,
             APPROACH_GAIN * distance,
         )
-        lookahead = max(LOOKAHEAD, LOOKAHEAD_TIME * speed)
+        if self.resume_index is not None:
+            speed = min(self.cruise_speed, LOCAL_CRUISE_SPEED, APPROACH_GAIN * distance)
+            lookahead = LOOKAHEAD
+        else:
+            lookahead = max(LOOKAHEAD, LOOKAHEAD_TIME * speed)
         target: WorldPoint = pursuit_target(position, start, end, lookahead)
         offset: WorldPoint = (target[0] - position[0], target[1] - position[1])
         lateral: float = lateral_offset(offset, yaw)
         curvature: float = pursuit_curvature(offset, lateral)
-        return self._pursuit_wheel_speeds(offset, yaw, speed, curvature)
+        speeds = self._pursuit_wheel_speeds(offset, yaw, speed, curvature)
+        if self._motion_clear(position, yaw, speeds):
+            return speeds
+        # The arc can clip an obstacle even when the straight segment is clear.
+        # Align in place before attempting to drive along the segment again.
+        self.aligning = True
+        heading_error = atan2(lateral, cos(yaw) * offset[0] + sin(yaw) * offset[1])
+        return wheel_speeds(0.0, self._bounded_turn_rate(3.0 * heading_error))
+
+    def _update_local_plan(self, time: float, position: WorldPoint) -> None:
+        self.next_scan = time + SCAN_PERIOD
+        hits = []
+        for sensor, site in self.laser:
+            distance = float(sensor.data[0])
+            if isfinite(distance) and 0 <= distance < 10:
+                # MuJoCo rangefinders point along the site's world-frame +z axis.
+                hits.append((
+                    float(site.xpos[0] + distance * site.xmat[2]),
+                    float(site.xpos[1] + distance * site.xmat[5]),
+                ))
+        self.recent_hits.append((time, hits))
+        while time - self.recent_hits[0][0] > HIT_MEMORY:
+            self.recent_hits.popleft()
+        self.costmap = costmap = LocalCostmap(
+            self.tiles, position, [hit for _, scan in self.recent_hits for hit in scan]
+        )
+
+        if self.resume_index is not None:
+            suffix = self.global_waypoints[self.resume_index:]
+            rejoin_clear = costmap.is_free(self.waypoints[-1]) and costmap.path_clear(
+                self.waypoints[-1], suffix, PATH_LOOKAHEAD
+            )
+            if rejoin_clear and self.target_index >= len(self.waypoints):
+                if costmap.path_clear(position, suffix, PATH_LOOKAHEAD):
+                    self.global_index = self.resume_index
+                    self.resume_index = None
+                    self.waypoints = self.global_waypoints
+                    self.target_index = self.global_index
+                    self.braking = False
+                    self.aligning = True
+                    self.waiting = False
+                    return
+            elif rejoin_clear and costmap.path_clear(
+                position, self.waypoints[self.target_index:], PATH_LOOKAHEAD
+            ):
+                self.waiting = False
+                return
+        elif costmap.path_clear(
+            position, self.global_waypoints[self.global_index:], PATH_LOOKAHEAD
+        ):
+            self.waiting = False
+            return
+
+        detour = costmap.detour(position, self.global_waypoints, self.global_index)
+        self.waiting = detour is None
+        if detour is not None:
+            self.waypoints, self.resume_index = detour
+            self.target_index = 1
+            self.braking = False
+            self.aligning = True
+
+    def _motion_clear(
+        self, position: WorldPoint, yaw: float, speeds: WheelSpeeds
+    ) -> bool:
+        if self.costmap is None:
+            return False
+        left, right = speeds
+        velocity = (left + right) * WHEEL_RADIUS / 2
+        turn_rate = (right - left) * WHEEL_RADIUS / TRACK
+        if abs(velocity) < 1e-6:
+            return True  # Turning in place uses the same circular footprint.
+        for step in range(1, 7):
+            t = MOTION_CHECK_TIME * step / 6
+            if abs(turn_rate) < 1e-6:
+                dx, dy = velocity * t * cos(yaw), velocity * t * sin(yaw)
+            else:
+                radius = velocity / turn_rate
+                heading = yaw + turn_rate * t
+                dx = radius * (sin(heading) - sin(yaw))
+                dy = radius * (cos(yaw) - cos(heading))
+            if not self.costmap.is_free((position[0] + dx, position[1] + dy)):
+                return False
+        return True
 
     def _pursuit_wheel_speeds(
         self, offset: WorldPoint, yaw: float, speed: float, curvature: float
