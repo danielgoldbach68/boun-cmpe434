@@ -200,28 +200,16 @@ class Controller:
         hits = self._laser_hits()
         costmap = LocalCostmap(self.tiles, position, hits)
 
-        if self.resume_index is not None:
-            suffix = self.global_waypoints[self.resume_index:]
-            rejoin_clear = costmap.is_free(self.waypoints[-1]) and costmap.path_clear(
-                self.waypoints[-1], suffix, PATH_LOOKAHEAD
-            )
-            if rejoin_clear and self.target_index >= len(self.waypoints):
-                if costmap.path_clear(position, suffix, PATH_LOOKAHEAD):
-                    self.global_index = self.resume_index
-                    self.resume_index = None
-                    self.waypoints = self.global_waypoints
-                    self.target_index = self.global_index
-                    self.braking = False
-                    self.aligning = True
-                    self.waiting = False
-                    return
-            elif not replan_requested and rejoin_clear and costmap.path_clear(
-                position, self.waypoints[self.target_index:], PATH_LOOKAHEAD
-            ):
-                self.waiting = False
-                return
-        elif not replan_requested and costmap.path_clear(
-            position, self.global_waypoints[self.global_index:], PATH_LOOKAHEAD
+        if self.resume_index is not None and self.target_index >= len(self.waypoints):
+            self.global_index = self.resume_index
+            self.resume_index = None
+            self.waypoints = self.global_waypoints
+            self.target_index = self.global_index
+            self.braking = False
+            self.aligning = True
+
+        if not replan_requested and costmap.path_clear(
+            position, self.waypoints[self.target_index:], PATH_LOOKAHEAD
         ):
             self.waiting = False
             return
