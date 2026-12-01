@@ -40,6 +40,7 @@ FINISH_TOLERANCE: float = 0.35  # m, inside the simulator's finish radius
 CRUISE_SPEED: float = 1.15  # m/s
 OBSTACLE_STOP_DISTANCE: float = 0.6  # m from the laser
 CLEARANCE_TIME: float = 1.5  # s of travel beyond the stop distance
+REALIGN_SPEED: float = 0.2  # m/s
 MAX_TURN_RATE: float = 1.2  # rad/s
 ALIGN_TOLERANCE: float = 0.12  # rad
 REALIGN_THRESHOLD: float = 0.55  # rad
@@ -69,6 +70,7 @@ class Controller:
 
         self.target_index: int = 1
         self.aligning: bool = True
+        self.started_driving = False
 
     def control(self, m: MjModel, d: MjData) -> WheelSpeeds:
         """Track the planned waypoints and return wheel speeds in rad/s.
@@ -106,8 +108,11 @@ class Controller:
         tolerance: float = FINISH_TOLERANCE if at_finish else CORNER_TOLERANCE
         if distance <= tolerance or self._entered_next_segment(position, start, end, distance):
             self.target_index += 1
+            if at_finish:
+                return 0.0, 0.0
             self.aligning = True
-            return 0.0, 0.0
+            start, end = self.waypoints[self.target_index - 1:self.target_index + 1]
+            distance = hypot(end[0] - position[0], end[1] - position[1])
 
         target = pursuit_target(
             position, start, end, LOOKAHEAD, self.waypoints[self.target_index + 1:]
@@ -140,8 +145,10 @@ class Controller:
         threshold: float = ALIGN_TOLERANCE if self.aligning else REALIGN_THRESHOLD
         self.aligning = abs(heading_error) > threshold
         if self.aligning:
-            return wheel_speeds(0.0, self._bounded_turn_rate(2.0 * heading_error))
+            forward = min(speed, REALIGN_SPEED) if self.started_driving else 0.0
+            return wheel_speeds(forward, self._bounded_turn_rate(2.0 * heading_error))
 
+        self.started_driving = True
         return wheel_speeds(speed, self._bounded_turn_rate(speed * curvature))
 
     @staticmethod
