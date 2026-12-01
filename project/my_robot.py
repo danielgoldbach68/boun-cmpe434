@@ -90,7 +90,7 @@ class Controller:
         ahead = ranges[6:13].min()  # the 7 beams within 30 degrees of straight ahead
 
         if ahead < 0.6:
-            return wheel_speeds(0.0, 1.0)  # turn in place
+            return wheel_speeds(0.0, 0.0)  # turn in place
 
         base = d.body("robot-base_link")
         position: WorldPoint = (float(base.xpos[0]), float(base.xpos[1]))
