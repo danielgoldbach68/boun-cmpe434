@@ -90,28 +90,42 @@ class Controller:
         ahead = ranges[6:13].min()  # the 7 beams within 30 degrees of straight ahead
 
         if ahead < 0.6:
-            return wheel_speeds(0.0, 0.0)  # turn in place
+            return wheel_speeds(0.0, 0.0)
 
         base = d.body("robot-base_link")
         position: WorldPoint = (float(base.xpos[0]), float(base.xpos[1]))
         orientation: Quaternion = Quaternion.from_sequence(base.xquat)
         yaw: float = orientation.yaw()
 
-        end: WorldPoint = self.waypoints[self.target_index]
+        start, end = self.waypoints[self.target_index - 1:self.target_index + 1]
         distance: float = hypot(end[0] - position[0], end[1] - position[1])
         at_finish: bool = self.target_index == len(self.waypoints) - 1
         tolerance: float = FINISH_TOLERANCE if at_finish else CORNER_TOLERANCE
-        if distance <= tolerance:
+        if distance <= tolerance or self._entered_next_segment(position, start, end, distance):
             self.target_index += 1
             self.aligning = True
             return 0.0, 0.0
 
-        start: WorldPoint = self.waypoints[self.target_index - 1]
-        target: WorldPoint = pursuit_target(position, start, end, LOOKAHEAD)
+        target = pursuit_target(
+            position, start, end, LOOKAHEAD, self.waypoints[self.target_index + 1:]
+        )
         offset: WorldPoint = (target[0] - position[0], target[1] - position[1])
         lateral: float = lateral_offset(offset, yaw)
         curvature: float = pursuit_curvature(offset, lateral)
         return self._pursuit_wheel_speeds(offset, yaw, distance, curvature)
+
+    def _entered_next_segment(
+        self, position: WorldPoint, start: WorldPoint, corner: WorldPoint, distance: float
+    ) -> bool:
+        """Recognize a rounded corner even if the robot misses the waypoint tolerance."""
+        next_index = self.target_index + 1
+        if next_index >= len(self.waypoints) or distance > LOOKAHEAD:
+            return False
+
+        incoming = pursuit_target(position, start, corner, 0.0)
+        outgoing = pursuit_target(position, corner, self.waypoints[next_index], 0.0)
+        x, y = position
+        return hypot(x - outgoing[0], y - outgoing[1]) < hypot(x - incoming[0], y - incoming[1])
 
     def _pursuit_wheel_speeds(
         self, offset: WorldPoint, yaw: float, distance: float, curvature: float
@@ -155,24 +169,34 @@ class Controller:
 
 # Pure-pursuit geometry adapted from A4/python/pure_pursuit_driver.py.
 def pursuit_target(
-    position: WorldPoint, start: WorldPoint, end: WorldPoint, lookahead: float
+    position: WorldPoint,
+    start: WorldPoint,
+    end: WorldPoint,
+    lookahead: float,
+    following: Sequence[WorldPoint] = (),
 ) -> WorldPoint:
-    """Steps 1–2. Project onto the segment and look ahead toward its endpoint."""
+    """Project onto the current segment, then advance by lookahead along the route."""
     dx: float = end[0] - start[0]
     dy: float = end[1] - start[1]
     length: float = hypot(dx, dy)
-    if length < 1e-9:
-        return end
+    remaining = lookahead
+    if length >= 1e-9:
+        projection = ((position[0] - start[0]) * dx + (position[1] - start[1]) * dy) / length
+        progress = max(0.0, min(length, projection))
+        if progress + remaining <= length:
+            fraction = (progress + remaining) / length
+            return start[0] + fraction * dx, start[1] + fraction * dy
+        remaining -= length - progress
 
-    projection: float = (
-        (position[0] - start[0]) * dx + (position[1] - start[1]) * dy
-    ) / length
-    progress: float = max(0.0, min(length, projection))
-    # this implementation is kinda limited by the capping of the lookahead distance :(
-    # A4 carries look-ahead across segments and stores monotonic progress.
-    # Cap it at this endpoint and let the controller decide when to turn.
-    fraction: float = min(length, progress + lookahead) / length
-    return start[0] + fraction * dx, start[1] + fraction * dy
+    for next_end in following:
+        dx, dy = next_end[0] - end[0], next_end[1] - end[1]
+        length = hypot(dx, dy)
+        if length >= 1e-9 and remaining <= length:
+            fraction = remaining / length
+            return end[0] + fraction * dx, end[1] + fraction * dy
+        remaining -= length
+        end = next_end
+    return end
 
 
 def lateral_offset(offset: WorldPoint, yaw: float) -> float:
