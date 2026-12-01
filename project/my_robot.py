@@ -37,7 +37,9 @@ class Quaternion(NamedTuple):
 LOOKAHEAD: float = 0.5  # m
 CORNER_TOLERANCE: float = 0.15  # m
 FINISH_TOLERANCE: float = 0.35  # m, inside the simulator's finish radius
-CRUISE_SPEED: float = 0.6  # m/s
+CRUISE_SPEED: float = 1.15  # m/s
+OBSTACLE_STOP_DISTANCE: float = 0.6  # m from the laser
+CLEARANCE_TIME: float = 1.5  # s of travel beyond the stop distance
 MAX_TURN_RATE: float = 1.2  # rad/s
 ALIGN_TOLERANCE: float = 0.12  # rad
 REALIGN_THRESHOLD: float = 0.55  # rad
@@ -84,12 +86,13 @@ class Controller:
         """
         if self.target_index >= len(self.waypoints):
             return 0.0, 0.0
-        
-        ranges = np.array([s.data[0] for s in self.laser])
-        ranges[ranges < 0] = np.inf  # nothing within range
-        ahead = ranges[6:13].min()  # the 7 beams within 30 degrees of straight ahead
 
-        if ahead < 0.6:
+        # Use the seven beams within 30 degrees of straight ahead.
+        ranges = np.array([sensor.data[0] for sensor in self.laser[6:13]])
+        ranges[ranges == -1.0] = np.inf  # no hit within sensor range
+        ahead = float(ranges.min())
+
+        if not ahead > OBSTACLE_STOP_DISTANCE:
             return wheel_speeds(0.0, 0.0)
 
         base = d.body("robot-base_link")
@@ -112,7 +115,8 @@ class Controller:
         offset: WorldPoint = (target[0] - position[0], target[1] - position[1])
         lateral: float = lateral_offset(offset, yaw)
         curvature: float = pursuit_curvature(offset, lateral)
-        return self._pursuit_wheel_speeds(offset, yaw, distance, curvature)
+        speed = min(CRUISE_SPEED, 0.8 * distance, (ahead - OBSTACLE_STOP_DISTANCE) / CLEARANCE_TIME)
+        return self._pursuit_wheel_speeds(offset, yaw, speed, curvature)
 
     def _entered_next_segment(
         self, position: WorldPoint, start: WorldPoint, corner: WorldPoint, distance: float
@@ -128,7 +132,7 @@ class Controller:
         return hypot(x - outgoing[0], y - outgoing[1]) < hypot(x - incoming[0], y - incoming[1])
 
     def _pursuit_wheel_speeds(
-        self, offset: WorldPoint, yaw: float, distance: float, curvature: float
+        self, offset: WorldPoint, yaw: float, speed: float, curvature: float
     ) -> WheelSpeeds:
         """Steps 5–6. Return wheel commands for this simulation step."""
         angle: float = atan2(offset[1], offset[0]) - yaw
@@ -138,7 +142,6 @@ class Controller:
         if self.aligning:
             return wheel_speeds(0.0, self._bounded_turn_rate(2.0 * heading_error))
 
-        speed: float = min(CRUISE_SPEED, 0.8 * distance)
         return wheel_speeds(speed, self._bounded_turn_rate(speed * curvature))
 
     @staticmethod
