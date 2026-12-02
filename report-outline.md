@@ -169,18 +169,15 @@ The moving obstacles can, and do bounce of walls in such a way, that they move i
 
 ## 4. Evaluation
 
-- Run the final controller and comparison variants on the same recorded seeds, for example 0–99. Specify the revision, dungeon dimensions, obstacle speed and a timeout in simulated seconds. Repeat on a larger grid if feasible and report it separately.
-- Define success as reaching the simulator's finish radius before timeout with zero prior robot–wall or robot–cylinder contacts. Count a continuous contact as one episode. Record arrival, contacts and timeout independently so a fast collision cannot look like a successful run.
-- Fill the table from run logs. Report travel time for collision-free finishes and compare paired times on seeds both variants finish cleanly.
+I ran each controller on the same 28 seeds (0–25, 42, 123), using the standard 4 × 3-cell dungeon, cylinders moving at 0.5 m/s, and a 300 s simulated cutoff. A clean finish means reaching within 0.5 m of the goal without hitting a wall or moving obstacle.
 
-| Controller or single change | Clean finishes / runs (%) | Median / 90th percentile finish time (s) | Wall / cylinder contact episodes | Timeouts |
-| --- | --- | --- | --- | --- |
-| Supplied reactive baseline | | | | |
-| Final controller | | | | |
-| Final with segment-limited lookahead | | | | |
-| Final with stationary realignment | | | | |
+| Controller | Reached goal | Clean finishes | Clean time median / p90 (s) | Wall / cylinder episodes |
+| --- | ---: | ---: | ---: | ---: |
+| Final | 25/28 | 19/28 (67.9%) | 85.73 / 187.83 | 0 / 10 |
+| Supplied reactive baseline | 1/28 | 0/28 (0.0%) | — | 453 / 15 |
+| Final with segment-limited lookahead | 25/28 | 15/28 (53.6%) | 85.07 / 145.97 | 0 / 17 |
+| Final with stationary realignment | 21/28 | 13/28 (46.4%) | 89.75 / 270.58 | 0 / 27 |
 
-- Replay representative failures and identify the first observable event, such as loss of corner clearance or a sustained stop. Include the seed and trace. Attribute a failure to a decision only when the matched comparison or replay supports that explanation.
 
 ## 5. Retrospective
 
