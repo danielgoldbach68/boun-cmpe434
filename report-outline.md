@@ -178,6 +178,20 @@ I ran each controller on the same 28 seeds (0–25, 42, 123), using the standard
 | Final with segment-limited lookahead | 25/28 | 15/28 (53.6%) | 85.07 / 145.97 | 0 / 17 |
 | Final with stationary realignment | 21/28 | 13/28 (46.4%) | 89.75 / 270.58 | 0 / 27 |
 
+![*Seed 8 reached the goal in 26.89 s.*](data/evaluation-seed-8.png)
+
+*Seed 8 reached the goal in 26.89 s.*
+
+![*Seed 6 reached the goal in 182.75 s.](data/evaluation-seed-6.png)
+
+*Seed 6 reached the goal in 182.75 s.
+
+![*Seed 10 timed out 46.52 m from the goal.](data/evaluation-seed-10.png)
+
+*Seed 10 timed out 46.52 m from the goal.
+
+
+Note that these plots were generated with the help of an AI Agent. 
 
 ## 5. Retrospective
 
@@ -186,8 +200,14 @@ In retroperspective I should have abandoned the idea of local replanning earlier
 ## 6. References
 
 [PythonRobotics A* source at the adapted revision](https://github.com/AtsushiSakai/PythonRobotics/blob/ef64608ceb0012f2a0b3d532fddc80243e807cfa/PathPlanning/AStar/a_star.py)
+
 [Robot Proving Grounds pure pursuit tutorial](https://existentialrobotics.org/RobotProvingGrounds/algorithms/control/content/pure_pursuit)
+
 [MuJoCo documentation](https://mujoco.readthedocs.io/)
+
 [TIAGo model notes](robots/pal_tiago_base/README.md)
+
 [Simulator](project/simulate.py)
+
 [Controller](project/my_robot.py)
+
